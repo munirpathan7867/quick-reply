@@ -1,5 +1,6 @@
 package com.example.quickreply
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -27,9 +28,11 @@ class MainActivity : Activity() {
             text = "Save"
             setOnClickListener { p.edit().putString("key", et.text.toString().trim()).putString("model", em.text.toString().trim()).apply(); Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show() }
         })
-        col.addView(tv("2) Keyboard ON karo (list me Quick Reply)"))
+        col.addView(tv("2) Bolke likhne ke liye Mic permission do"))
+        col.addView(Button(this).apply { text = "Mic permission"; setOnClickListener { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1) } })
+        col.addView(tv("3) Keyboard ON karo (list me Quick Reply)"))
         col.addView(Button(this).apply { text = "Keyboard settings"; setOnClickListener { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) } })
-        col.addView(tv("3) Kisi bhi app me keyboard chuno"))
+        col.addView(tv("4) Kisi bhi app me keyboard chuno"))
         col.addView(Button(this).apply {
             text = "Keyboard chuno"
             setOnClickListener { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker() }

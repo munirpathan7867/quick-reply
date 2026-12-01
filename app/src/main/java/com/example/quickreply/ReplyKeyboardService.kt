@@ -1,6 +1,13 @@
 package com.example.quickreply
 
+import android.Manifest
 import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -35,6 +42,10 @@ class ReplyKeyboardService : InputMethodService() {
     private lateinit var keysBox: LinearLayout
     private var shiftBtn: Button? = null
     private val letters = mutableListOf<Button>()
+    private var recognizer: SpeechRecognizer? = null
+    private var listening = false
+    private var micBtn: Button? = null
+    private var speechLang = "hi-IN"
 
     private val BG = 0xFFEEF0F8.toInt()
     private val WHITE = 0xFFFFFFFF.toInt()
@@ -67,22 +78,42 @@ class ReplyKeyboardService : InputMethodService() {
         setOnClickListener { performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); onClick() }
     }
 
+    private fun fkey(t: String, fill: Int, tc: Int = TXT, size: Float = 20f, onDown: () -> Unit): Button =
+        key(t, fill, tc, size) {}.apply {
+            setOnClickListener(null)
+            setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { v.isPressed = true; v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); onDown() }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.isPressed = false
+                }
+                true
+            }
+        }
+
     private fun row() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
     private fun kw(w: Float) = LinearLayout.LayoutParams(0, dp(46), w).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }
 
     override fun onCreateInputView(): View {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); setPadding(dp(3), dp(4), dp(3), dp(6)) }
-        info = TextView(this).apply { setTextColor(MUTED); textSize = 12f; text = "Hinglish likho, phir English dabao"; setPadding(dp(6), 0, dp(6), 0) }
+        info = TextView(this).apply { setTextColor(MUTED); textSize = 12f; text = "Hinglish likho ya \uD83C\uDFA4 dabake bolo"; maxLines = 2; setPadding(dp(6), 0, dp(6), 0) }
         sugg = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(info); root.addView(sugg)
 
         val bar = row()
-        bar.addView(key("English", WHITE, ACCENT, 15f) { translate() }.also { it.setTypeface(null, Typeface.BOLD) }, kw(2f))
-        bar.addView(key("Reply", WHITE, ACCENT, 15f) { suggest() }.also { it.setTypeface(null, Typeface.BOLD) }, kw(2f))
-        val toneBtn = key(tones[0], WHITE, TXT, 15f) {}
+        bar.addView(key("Samjho", WHITE, ACCENT, 13f) { understand() }.also { it.setTypeface(null, Typeface.BOLD) }, kw(2f))
+        bar.addView(key("English", WHITE, ACCENT, 13f) { translate() }.also { it.setTypeface(null, Typeface.BOLD) }, kw(2f))
+        bar.addView(key("Reply", WHITE, ACCENT, 13f) { suggest() }.also { it.setTypeface(null, Typeface.BOLD) }, kw(2f))
+        val toneBtn = key(tones[0], WHITE, TXT, 13f) {}
         toneBtn.setOnClickListener { toneIdx = (toneIdx + 1) % tones.size; toneBtn.text = tones[toneIdx] }
         bar.addView(toneBtn, kw(2f))
-        bar.addView(key("\uD83C\uDF10", WHITE, TXT, 18f) { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker() }, kw(1f))
+        val mb = key("\uD83C\uDFA4", WHITE, TXT, 18f) { toggleMic() }
+        mb.setOnLongClickListener {
+            speechLang = if (speechLang == "hi-IN") "en-IN" else "hi-IN"
+            say(if (speechLang == "hi-IN") "Mic: Hindi (hi-IN)" else "Mic: English (en-IN)"); true
+        }
+        micBtn = mb
+        bar.addView(mb, kw(1.2f))
+        bar.addView(key("\uD83C\uDF10", WHITE, TXT, 18f) { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker() }, kw(1.2f))
         root.addView(bar)
 
         keysBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -95,7 +126,7 @@ class ReplyKeyboardService : InputMethodService() {
     override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(editorInfo, restarting)
         if (::sugg.isInitialized) sugg.removeAllViews()
-        if (::keysBox.isInitialized) { mode = 0; render(); autoShift() }
+        if (::keysBox.isInitialized) { if (mode != 0) { mode = 0; render() }; autoShift() }
     }
 
     private fun spacer(w: Float) = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, w) }
@@ -105,7 +136,7 @@ class ReplyKeyboardService : InputMethodService() {
         if (pad > 0f) r.addView(spacer(pad))
         lead?.let { r.addView(it, kw(1.5f)) }
         keys.forEach { ch ->
-            val b = key(ch.toString(), WHITE, TXT, if (ch.isDigit()) 18f else 21f) { type(ch) }
+            val b = fkey(ch.toString(), WHITE, TXT, if (ch.isDigit()) 18f else 21f) { type(ch) }
             if (ch.isLetter()) letters.add(b)
             r.addView(b, kw(1f))
         }
@@ -129,7 +160,7 @@ class ReplyKeyboardService : InputMethodService() {
         return b
     }
 
-    private fun del() { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL); autoShift() }
+    private fun del() { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL); scheduleAuto() }
 
     private fun enter() {
         val ei = currentInputEditorInfo
@@ -137,29 +168,28 @@ class ReplyKeyboardService : InputMethodService() {
         val noEnter = ((ei?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
         if (!noEnter && a != EditorInfo.IME_ACTION_NONE && a != EditorInfo.IME_ACTION_UNSPECIFIED) currentInputConnection?.performEditorAction(a)
         else currentInputConnection?.commitText("\n", 1)
-        autoShift()
+        afterEnd = false; setShift(true); scheduleAuto()
     }
 
     private fun bottomRow(first: String, firstMode: Int): LinearLayout {
         val r = row()
-        r.addView(key(first, SPECIAL, TXT, 15f) { mode = firstMode; render(); autoShift() }, kw(1.5f))
-        r.addView(key(",", SPECIAL) { commit(",") }, kw(1f))
-        r.addView(key("\uD83D\uDE0A", WHITE, TXT, 20f) { mode = 2; render() }, kw(1f))
-        r.addView(key("Hinglish", WHITE, MUTED, 16f) { commit(" ") }, kw(5f))
-        r.addView(key(".", SPECIAL) { commit(".") }, kw(1f))
-        r.addView(key("\u21B5", SPECIAL, TXT, 22f) { enter() }, kw(1.5f))
+        r.addView(fkey(first, SPECIAL, TXT, 15f) { mode = firstMode; render(); scheduleAuto() }, kw(1.5f))
+        r.addView(fkey(",", SPECIAL) { commit(",") }, kw(1f))
+        r.addView(fkey("\uD83D\uDE0A", WHITE, TXT, 20f) { mode = 2; render() }, kw(1f))
+        r.addView(fkey("Hinglish", WHITE, MUTED, 16f) { commit(" ") }, kw(5f))
+        r.addView(fkey(".", SPECIAL) { commit(".") }, kw(1f))
+        r.addView(fkey("\u21B5", SPECIAL, TXT, 22f) { enter() }, kw(1.5f))
         return r
     }
 
     private fun render() {
-        keysBox.removeAllViews(); letters.clear(); shiftBtn = null
+        keysBox.removeAllViews(); letters.clear(); shiftBtn = null; shownShift = false
         when (mode) {
             0 -> {
                 keysBox.addView(keyRow("1234567890"))
                 keysBox.addView(keyRow("qwertyuiop"))
                 keysBox.addView(keyRow("asdfghjkl", 0.5f))
-                val sb = key("\u21E7", SPECIAL, TXT, 22f) {}
-                sb.setOnClickListener { shift = !shift; refresh() }
+                val sb = fkey("\u21E7", SPECIAL, TXT, 22f) { setShift(!shift) }
                 shiftBtn = sb
                 keysBox.addView(keyRow("zxcvbnm", 0f, sb, backKey()))
                 keysBox.addView(bottomRow("?123", 1))
@@ -173,12 +203,12 @@ class ReplyKeyboardService : InputMethodService() {
             else -> {
                 emojis.forEach { line ->
                     val r = row()
-                    line.forEach { e -> r.addView(key(e, BG, TXT, 24f) { commit(e) }, kw(1f)) }
+                    line.forEach { e -> r.addView(fkey(e, BG, TXT, 24f) { commit(e) }, kw(1f)) }
                     keysBox.addView(r)
                 }
                 val r = row()
-                r.addView(key("ABC", SPECIAL, TXT, 15f) { mode = 0; render(); autoShift() }, kw(1.5f))
-                r.addView(key("Hinglish", WHITE, MUTED, 16f) { commit(" ") }, kw(5f))
+                r.addView(fkey("ABC", SPECIAL, TXT, 15f) { mode = 0; render(); scheduleAuto() }, kw(1.5f))
+                r.addView(fkey("Hinglish", WHITE, MUTED, 16f) { commit(" ") }, kw(5f))
                 r.addView(backKey(), kw(1.5f))
                 keysBox.addView(r)
             }
@@ -186,23 +216,43 @@ class ReplyKeyboardService : InputMethodService() {
         refresh()
     }
 
+    private var shownShift = false
+    private var afterEnd = false
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val autoRun = Runnable { autoShift() }
+
     private fun refresh() {
-        letters.forEach { it.text = if (shift) it.text.toString().uppercase() else it.text.toString().lowercase() }
+        if (shownShift != shift) {
+            shownShift = shift
+            letters.forEach { it.text = if (shift) it.text.toString().uppercase() else it.text.toString().lowercase() }
+        }
         shiftBtn?.text = if (shift) "\u2B06" else "\u21E7"
     }
 
+    private fun setShift(v: Boolean) { shift = v; refresh() }
+
+    private fun scheduleAuto() { uiHandler.removeCallbacks(autoRun); uiHandler.postDelayed(autoRun, 250) }
+
     private fun autoShift() {
         val b = currentInputConnection?.getTextBeforeCursor(3, 0)?.toString() ?: ""
+        afterEnd = false
         shift = b.isEmpty() || b.endsWith("\n") || Regex("[.!?]\\s$").containsMatchIn(b)
         if (::keysBox.isInitialized) refresh()
     }
 
-    private fun commit(s: String) { currentInputConnection?.commitText(s, 1); autoShift() }
+    private fun track(s: String) {
+        val last = s.lastOrNull() ?: return
+        if (last == '\n' || (last == ' ' && (afterEnd || (s.length > 1 && s[s.length - 2] in ".!?")))) { afterEnd = false; setShift(true) }
+        else if (last == '.' || last == '!' || last == '?') { afterEnd = true; setShift(false) }
+        else { afterEnd = false; setShift(false) }
+    }
+
+    private fun commit(s: String) { currentInputConnection?.commitText(s, 1); track(s) }
 
     private fun type(c: Char) {
         val s = if (shift && c.isLetter()) c.uppercaseChar().toString() else c.toString()
         currentInputConnection?.commitText(s, 1)
-        autoShift()
+        track(s)
     }
 
     private fun fieldText(): Pair<String, String> {
@@ -214,7 +264,7 @@ class ReplyKeyboardService : InputMethodService() {
         val ic = currentInputConnection ?: return
         val (b, a) = fieldText()
         ic.beginBatchEdit(); ic.deleteSurroundingText(b.length, a.length); ic.commitText(t, 1); ic.endBatchEdit()
-        autoShift()
+        scheduleAuto()
     }
 
     private var lastErr = ""
@@ -228,10 +278,10 @@ class ReplyKeyboardService : InputMethodService() {
         thread {
             val out = try {
                 val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent").openConnection() as HttpURLConnection
-                c.requestMethod = "POST"; c.connectTimeout = 15000; c.readTimeout = 30000; c.doOutput = true
+                c.requestMethod = "POST"; c.connectTimeout = 15000; c.readTimeout = 45000; c.doOutput = true
                 c.setRequestProperty("x-goog-api-key", key)
                 c.setRequestProperty("content-type", "application/json")
-                val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+                val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt))))).put("generationConfig", JSONObject().put("temperature", 0.6))
                 c.outputStream.use { it.write(body.toString().toByteArray()) }
                 val ok = c.responseCode in 200..299
                 val s = (if (ok) c.inputStream else c.errorStream).bufferedReader().readText()
@@ -242,31 +292,113 @@ class ReplyKeyboardService : InputMethodService() {
         }
     }
 
+    private fun mic(on: Boolean) { listening = on; micBtn?.text = if (on) "\u23F9" else "\uD83C\uDFA4" }
+
+    private fun toggleMic() {
+        if (listening) { recognizer?.stopListening(); return }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { say("Pehle Quick Reply app me Mic permission do"); return }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) { say("Is phone me voice recognition nahi mila"); return }
+        recognizer?.destroy()
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        r.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(p: Bundle?) { mic(true); say("Bolo\u2026 (khatam hone par ruk jaayega)") }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(v: Float) {}
+            override fun onBufferReceived(b: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(e: Int) { mic(false); say("Mic error ($e). Dobara \uD83C\uDFA4 dabao") }
+            override fun onPartialResults(b: Bundle?) {
+                val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                if (!t.isNullOrBlank()) say(t)
+            }
+            override fun onResults(b: Bundle?) {
+                mic(false)
+                val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                if (t.isNullOrBlank()) { say("Kuch sunai nahi diya"); return }
+                val before = fieldText().first
+                commit((if (before.isNotEmpty() && !before.endsWith(" ") && !before.endsWith("\n")) " " else "") + t + " ")
+                say("Likh diya \u2713 Ab English dabao")
+            }
+            override fun onEvent(t: Int, b: Bundle?) {}
+        })
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLang)
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        r.startListening(i)
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        recognizer?.destroy(); recognizer = null; mic(false)
+    }
+
+    override fun onDestroy() { recognizer?.destroy(); super.onDestroy() }
+
+    private fun clipText(): String {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val c = cm.primaryClip
+        return if (c != null && c.itemCount > 0) c.getItemAt(0).coerceToText(this)?.toString()?.trim() ?: "" else ""
+    }
+
+    private fun addCard(t: String) {
+        val tv = TextView(this).apply {
+            text = t; setTextColor(TXT); textSize = 15f; background = shape(WHITE)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        sugg.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
+    }
+
+    private fun addReply(rep: String) {
+        val rb = key(rep, WHITE, TXT, 15f) { replaceAll(rep); sugg.removeAllViews(); say("Ho gaya \u2713") }
+        rb.isSingleLine = false; rb.gravity = Gravity.START or Gravity.CENTER_VERTICAL; rb.setPadding(dp(12), dp(8), dp(12), dp(8))
+        sugg.addView(rb, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
+    }
+
+    private val HUMAN = "Sound like a real human typing fast on their phone, NOT like an AI. Use everyday words and contractions (don't, I'm, gonna, wanna). Keep it short, one or two short sentences unless the message really needs more. Casual texting rhythm: starting in lowercase or skipping the final period is fine in a casual tone. Never use em dashes, semicolons, bullet points, headings, quotation marks around the reply, hashtags, or stock phrases like 'Certainly', 'Absolutely', 'I'd be happy to', 'I hope this finds you well', 'Great question', 'Feel free to', 'Sure thing'. Don't over-explain, don't over-apologize, don't use many exclamation marks, and use at most one emoji and only if it truly fits. Don't repeat their words back to them. Mirror their level of formality and message length."
+
+    private fun clean(t: String): String = t.trim().trim('"', '\u201C', '\u201D')
+        .replace(" \u2014 ", ", ").replace("\u2014", ", ").replace(" \u2013 ", ", ").replace("\u2013", "-")
+        .replace('\u2019', '\'').replace('\u2018', '\'').replace('\u201C', '"').replace('\u201D', '"')
+        .replace("\u2026", "...")
+
     private fun translate() {
         val (b, a) = fieldText()
         val t = (b + a).trim()
-        if (t.isEmpty()) { say("Pehle Hinglish likho"); return }
+        if (t.isEmpty()) { say("Pehle Hinglish likho ya bolo"); return }
         sugg.removeAllViews()
-        ask("Translate this chat message (Hinglish/Hindi/English mix) into natural, fluent English as a real person would text it on WhatsApp, Discord or Instagram. Tone: ${tones[toneIdx]}. Keep the meaning and personal voice. Output ONLY the final message, nothing else.\n\nMessage:\n$t") { r ->
-            if (r == null) say("Error ($lastErr): key, model ya internet check karo") else { replaceAll(r); say("Ho gaya \u2713") }
+        ask("Translate this chat message (Hindi in Devanagari or Roman letters, Hinglish, or English mix) into natural, fluent English as a real person would text it on WhatsApp, Discord or Instagram. Tone: ${tones[toneIdx]}. Keep the exact meaning and personal voice; do not add or drop anything. $HUMAN Output ONLY the final message, nothing else.\n\nMessage:\n$t") { r ->
+            if (r == null) say("Error ($lastErr): key, model ya internet check karo") else { replaceAll(clean(r)); say("Ho gaya \u2713") }
+        }
+    }
+
+    private fun understand() {
+        val msg = clipText()
+        if (msg.isEmpty()) { say("Pehle unka message copy karo (long-press \u2192 Copy)"); return }
+        sugg.removeAllViews()
+        ask("Someone sent me this chat message (may be English, Hindi or Hinglish):\n\"$msg\"\n\nExplain to me in very simple Hinglish (Hindi in Roman letters, easy everyday words) what they are saying and what they want from me, including the tone or any hidden meaning. 2-4 short lines. Do not translate word for word. Output ONLY the explanation.") { r ->
+            if (r == null) { say("Error ($lastErr): key, model ya internet check karo"); return@ask }
+            say("Message: " + msg.take(60))
+            addCard("Matlab:\n$r")
         }
     }
 
     private fun suggest() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val msg = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim() ?: ""
+        val msg = clipText()
         if (msg.isEmpty()) { say("Pehle jo message aaya use copy karo"); return }
         val (b, a) = fieldText()
         val want = (b + a).trim()
         sugg.removeAllViews()
-        ask("Someone sent me this message:\n\"$msg\"\n\nWhat I want to say (Hinglish, may be empty): ${if (want.isEmpty()) "(nothing, suggest good replies yourself)" else want}\n\nWrite 3 different English replies I can send, matching their style. Tone: ${tones[toneIdx]}. Output ONLY the 3 replies separated by a line containing just ---") { r ->
+        val mine = if (want.isEmpty()) "(empty, I have not decided what to say)" else want
+        ask("You help me reply to a chat message.\n\nTHEIR MESSAGE (any language):\n\"$msg\"\n\nMY OWN WORDS (Hindi, Hinglish or English, may be empty):\n\"$mine\"\n\nRules:\n- Reply only to what they actually said or asked. If they asked a question, answer it.\n- If my words are given, every reply must say exactly that, only polished into natural English. Never add facts, promises or details I did not give.\n- If my words are empty, give 3 genuinely different replies (for example: agree, politely decline or postpone, ask a clarifying question) without inventing personal facts.\n- $HUMAN Tone: ${tones[toneIdx]}.\n- Output format, exactly: first a line starting with MATLAB: that explains in very simple Hinglish what they said and want. Then a line containing only ###. Then the 3 replies separated by lines containing only ---. No labels, no quotes, no other text.") { r ->
             if (r == null) { say("Error ($lastErr): key, model ya internet check karo"); return@ask }
-            say("Reply chuno")
-            r.split(Regex("\\n\\s*---\\s*\\n")).map { it.trim() }.filter { it.isNotEmpty() }.take(3).forEach { rep ->
-                val rb = key(rep, WHITE, TXT, 15f) { replaceAll(rep); sugg.removeAllViews(); say("Ho gaya \u2713") }
-                rb.isSingleLine = false; rb.gravity = Gravity.START or Gravity.CENTER_VERTICAL; rb.setPadding(dp(12), dp(8), dp(12), dp(8))
-                sugg.addView(rb, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
-            }
+            say("Message: " + msg.take(60))
+            val parts = r.split("###", limit = 2)
+            val meaning = if (parts.size == 2) parts[0].replace(Regex("^\\s*MATLAB:\\s*", RegexOption.IGNORE_CASE), "").trim() else ""
+            val reps = (if (parts.size == 2) parts[1] else r).trim().split(Regex("\\n\\s*---\\s*\\n")).map { it.trim() }.filter { it.isNotEmpty() }.take(3)
+            if (meaning.isNotEmpty()) addCard("Matlab:\n$meaning")
+            reps.forEach { addReply(clean(it)) }
         }
     }
 }
